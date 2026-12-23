@@ -1,4 +1,4 @@
-"""
+`"""
 Social Trend Tracker Pro
 - Cookie-optional Instagram: guest DOM + public discovery by default (no session cookies).
 - Optional IG cookies only when you explicitly enable them for richer GraphQL metadata.
@@ -363,6 +363,25 @@ def count_by_hashtag(records: list, tags: list[str]) -> dict[str, int]:
     return counts
 
 
+def safe_num(v, default: float = 0.0) -> float:
+    """Coerce views/likes for stats — NaN/None/bad strings → 0."""
+    if v is None:
+        return default
+    try:
+        if pd.isna(v):
+            return default
+    except Exception:
+        pass
+    try:
+        n = float(v)
+        if n != n:  # NaN
+            return default
+        return n
+    except Exception:
+        n = parse_num(v)
+        return float(n) if n is not None else default
+
+
 # ── SESSION DATA ──────────────────────────────────────────────────────────────
 def get_user_records():
     if "user_records" not in st.session_state:
@@ -651,12 +670,20 @@ def enrich_ig_guest(code: str, clean_tag: str, alt: str = "", src: str = "") -> 
         return base
     if base.get("thumbnail") and not rec.get("thumbnail"):
         rec["thumbnail"] = base["thumbnail"]
-    if alt and (not rec.get("title") or str(rec["title"]).startswith("#")):
-        rec["title"] = alt[:150].replace("\n", " ")
-    if alt and len(str(rec.get("description") or "")) < 20:
-        rec["description"] = alt.replace("\n", " ")
-    if not rec.get("engagement"):
-        rec["engagement"] = rec.get("views") or rec.get("likes") or 0
+    # Keep grid alt (usually has #hashtags) so exact-match + stats still see them
+    alt_clean = (alt or "").replace("\n", " ").strip()
+    if alt_clean:
+        if not rec.get("title") or str(rec["title"]).startswith("#"):
+            rec["title"] = alt_clean[:150]
+        desc = str(rec.get("description") or "").strip()
+        if alt_clean.lower() not in desc.lower():
+            rec["description"] = f"{desc} {alt_clean}".strip() if desc else alt_clean
+    # Always stamp the scrape tag for stats grouping
+    rec["hashtag"] = f"#{clean_tag}"
+    views = rec.get("views")
+    likes = rec.get("likes")
+    eng = safe_num(views) or safe_num(likes) or safe_num(rec.get("engagement"))
+    rec["engagement"] = int(eng) if eng else 0
     rec["category"] = classify_category(
         f"{rec.get('title', '')} {rec.get('description', '')} {clean_tag}"
     )
@@ -1738,7 +1765,16 @@ for col, default in (
 df["engagement"] = pd.to_numeric(df["engagement"], errors="coerce").fillna(0)
 df["views"] = pd.to_numeric(df["views"], errors="coerce")
 df["likes"] = pd.to_numeric(df["likes"], errors="coerce")
+if "comments" not in df.columns:
+    df["comments"] = pd.NA
+df["comments"] = pd.to_numeric(df["comments"], errors="coerce")
 df["uploaded_at"] = pd.to_datetime(df["posted_on"], errors="coerce", utc=True)
+# Guest rows often lack a real post date — fall back to scraped_at so L30/L7 aren't empty
+if "scraped_at" in df.columns:
+    _scraped = pd.to_datetime(df["scraped_at"], errors="coerce", utc=True)
+    df["uploaded_at"] = df["uploaded_at"].fillna(_scraped)
+df["hashtag"] = df["hashtag"].fillna("").astype(str)
+df["hashtag_key"] = df["hashtag"].str.lower().str.strip().str.lstrip("#")
 
 # Exact keyword/#hashtag must appear in title or description (not just scrape stamp).
 if sel_tags:
@@ -1908,39 +1944,75 @@ with t_stats:
     with s4:
         st.metric("YouTube Videos", len(dff[dff["platform"] == "YouTube Videos"]))
 
+    e1, e2, e3 = st.columns(3)
+    with e1:
+        st.metric("Total views", f"{int(dff['views'].fillna(0).sum()):,}")
+    with e2:
+        st.metric("Total likes", f"{int(dff['likes'].fillna(0).sum()):,}")
+    with e3:
+        st.metric("Total engagement", f"{int(dff['engagement'].fillna(0).sum()):,}")
+
     st.divider()
     st.markdown("#### Stats by final-list hashtag / keyword")
-    tags_for_stats = sel_tags or list(st.session_state.final_keywords or [])
-    if tags_for_stats and not dff.empty:
+    tags_for_stats = [normalize_tag(t) for t in (sel_tags or st.session_state.final_keywords or []) if normalize_tag(t)]
+    if not tags_for_stats and not dff.empty:
+        # Fall back to whatever hashtags are on the cards themselves
+        tags_for_stats = sorted({
+            normalize_tag(h) for h in dff["hashtag"].tolist() if normalize_tag(str(h))
+        })
+
+    if not dff.empty and tags_for_stats:
         rows = []
-        recs = dff.to_dict(orient="records")
-        by_tag = count_by_hashtag(recs, tags_for_stats)
         for t in tags_for_stats:
-            tag_recs = [r for r in recs if text_has_exact_tag(record_text_blob(r), t)]
+            # Prefer the stamp on each card (reliable), also count text matches
+            by_stamp = dff[dff["hashtag_key"] == t]
+            if by_stamp.empty:
+                mask = dff.apply(
+                    lambda r, tag=t: text_has_exact_tag(
+                        f"{r.get('title', '')} {r.get('description', '')} {r.get('hashtag', '')}",
+                        tag,
+                    ),
+                    axis=1,
+                )
+                by_stamp = dff[mask]
             rows.append({
                 "hashtag": f"#{t}",
-                "posts": by_tag.get(t, 0),
-                "instagram": sum(1 for r in tag_recs if r.get("platform") == "Instagram Reels"),
-                "yt_shorts": sum(1 for r in tag_recs if r.get("platform") == "YouTube Shorts"),
-                "yt_videos": sum(1 for r in tag_recs if r.get("platform") == "YouTube Videos"),
-                "views_sum": int(sum(float(r.get("views") or 0) for r in tag_recs)),
-                "likes_sum": int(sum(float(r.get("likes") or 0) for r in tag_recs)),
+                "posts": int(len(by_stamp)),
+                "instagram": int((by_stamp["platform"] == "Instagram Reels").sum()) if not by_stamp.empty else 0,
+                "yt_shorts": int((by_stamp["platform"] == "YouTube Shorts").sum()) if not by_stamp.empty else 0,
+                "yt_videos": int((by_stamp["platform"] == "YouTube Videos").sum()) if not by_stamp.empty else 0,
+                "views_sum": int(by_stamp["views"].fillna(0).sum()) if not by_stamp.empty else 0,
+                "likes_sum": int(by_stamp["likes"].fillna(0).sum()) if not by_stamp.empty else 0,
+                "engagement_sum": int(by_stamp["engagement"].fillna(0).sum()) if not by_stamp.empty else 0,
             })
         tag_df = pd.DataFrame(rows)
         st.dataframe(tag_df, use_container_width=True, hide_index=True)
-        st.bar_chart(tag_df.set_index("hashtag")["posts"])
+        chart_df = tag_df[["hashtag", "posts", "views_sum", "likes_sum", "engagement_sum"]].copy()
+        chart_df["hashtag"] = chart_df["hashtag"].str.lstrip("#")
+        st.markdown("##### Posts per hashtag")
+        st.bar_chart(chart_df, x="hashtag", y="posts")
+        st.markdown("##### Engagement per hashtag")
+        st.bar_chart(chart_df, x="hashtag", y="engagement_sum")
         last = st.session_state.get("last_scrape_by_tag") or {}
         if last:
             st.caption(
                 "Last scrape exact matches: "
                 + " · ".join(f"#{k}: {v}" for k, v in last.items())
             )
+    elif dff.empty:
+        st.info("No posts in the current filter.")
     else:
-        st.info("No final-list tags or matching posts yet.")
+        st.info("No hashtags to summarize — build a final list or scrape again.")
 
     st.divider()
     st.markdown("#### Top Categories by Items")
     if not dff.empty:
-        st.bar_chart(dff["category"].value_counts())
+        cat_counts = (
+            dff["category"].fillna("None").astype(str).replace("", "None").value_counts()
+            .rename_axis("category").reset_index(name="posts")
+        )
+        st.dataframe(cat_counts, use_container_width=True, hide_index=True)
+        st.bar_chart(cat_counts, x="category", y="posts")
     else:
         st.caption("No category data.")
+`
