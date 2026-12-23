@@ -297,6 +297,39 @@ def parse_keyword_list(raw: str) -> list[str]:
     return out
 
 
+def text_has_exact_tag(text: str, tag: str) -> bool:
+    """
+    Exact keyword/hashtag presence in title/description.
+    Matches #tag or the bare tag as its own token — not substrings (kurtis ≠ kurti).
+    """
+    if not text or not tag:
+        return False
+    tag = normalize_tag(tag)
+    if not tag:
+        return False
+    blob = str(text)
+    if re.search(rf"(?i)#{re.escape(tag)}(?![a-z0-9_])", blob):
+        return True
+    if re.search(rf"(?i)(?<![a-z0-9_]){re.escape(tag)}(?![a-z0-9_])", blob):
+        return True
+    return False
+
+
+def record_matches_keywords(rec: dict, tags: list[str]) -> bool:
+    """True only if at least one selected keyword/hashtag appears exactly in post text."""
+    if not tags:
+        return False
+    blob = " ".join(
+        str(rec.get(k) or "")
+        for k in ("title", "description", "hashtag")
+    )
+    return any(text_has_exact_tag(blob, t) for t in tags)
+
+
+def filter_records_exact(records: list, tags: list[str]) -> list:
+    return [r for r in records if record_matches_keywords(r, tags)]
+
+
 # ── SESSION DATA ──────────────────────────────────────────────────────────────
 def get_user_records():
     if "user_records" not in st.session_state:
@@ -1355,7 +1388,7 @@ if "all_tags" not in st.session_state:
 if "sel_tags" not in st.session_state:
     st.session_state.sel_tags = BASE_TAGS[:2]
 if "sel_plats" not in st.session_state:
-    st.session_state.sel_plats = ["YouTube Shorts", "YouTube Videos"]
+    st.session_state.sel_plats = []
 if "per_tag" not in st.session_state:
     st.session_state.per_tag = 50
 if "sort_mode" not in st.session_state:
@@ -1364,14 +1397,20 @@ if "fresh_refresh" not in st.session_state:
     st.session_state.fresh_refresh = True
 if "use_ig_cookies" not in st.session_state:
     st.session_state.use_ig_cookies = False
-if "keywords_draft" not in st.session_state:
-    st.session_state.keywords_draft = ", ".join(st.session_state.sel_tags)
+if "final_keywords" not in st.session_state:
+    st.session_state.final_keywords = []
 
 st.session_state.per_tag = int(min(max(10, st.session_state.per_tag), MAX_POSTS))
-st.session_state.sel_tags = [normalize_tag(t) for t in st.session_state.sel_tags if normalize_tag(t)]
-for t in st.session_state.sel_tags:
+st.session_state.final_keywords = [
+    normalize_tag(t) for t in (st.session_state.final_keywords or []) if normalize_tag(t)
+][:MAX_TAGS_SOFT]
+st.session_state.sel_tags = list(st.session_state.final_keywords)
+for t in st.session_state.final_keywords:
     if t not in st.session_state.all_tags:
         st.session_state.all_tags.append(t)
+# Keep platform list clean — never re-inflate from stale defaults
+_valid_plats = {"Instagram Reels", "YouTube Shorts", "YouTube Videos"}
+st.session_state.sel_plats = [p for p in (st.session_state.sel_plats or []) if p in _valid_plats]
 
 # ── STYLES ────────────────────────────────────────────────────────────────────
 st.markdown(
@@ -1454,80 +1493,108 @@ with st.sidebar:
 
     st.divider()
     st.subheader("Keywords / hashtags")
-    st.caption("Type tags separated by commas, then Apply (or just Scrape — the box is the source of truth).")
-    if "keywords_box" not in st.session_state:
-        st.session_state.keywords_box = st.session_state.keywords_draft
-    st.text_area(
-        "Keywords",
-        height=90,
-        placeholder="kurti, ethnicwear, viralproduct",
-        label_visibility="collapsed",
-        key="keywords_box",
+    st.caption(
+        "1) Type manual tags and/or pick presets → 2) Build final list → 3) Scrape uses that locked list."
     )
-    apply_kw = st.button("Apply keywords", use_container_width=True)
-    if apply_kw:
-        parsed = parse_keyword_list(st.session_state.keywords_box)
-        if not parsed:
-            st.warning("Enter at least one keyword.")
+
+    # Editable inputs start empty — never pre-seed from final_keywords (that made picks "assume two").
+    st.text_area(
+        "Manual keywords (comma-separated)",
+        height=80,
+        placeholder="kurti, ethnicwear, viralproduct",
+        key="manual_kw_input",
+    )
+    if st.session_state.pop("_reset_preset_pick", False) or "preset_kw_pick" not in st.session_state:
+        st.session_state.preset_kw_pick = []
+    st.multiselect(
+        f"Preset / dropdown picks (max {MAX_TAGS_SOFT})",
+        options=st.session_state.all_tags,
+        max_selections=MAX_TAGS_SOFT,
+        key="preset_kw_pick",
+        help="Only what you select here is merged — nothing is auto-added.",
+    )
+
+    b1, b2 = st.columns(2)
+    with b1:
+        build_kw = st.button("Build final list", use_container_width=True, type="primary")
+    with b2:
+        clear_kw = st.button("Clear final list", use_container_width=True)
+
+    if clear_kw:
+        st.session_state.final_keywords = []
+        st.session_state.sel_tags = []
+        st.session_state._reset_preset_pick = True
+        st.rerun()
+
+    if build_kw:
+        manual = parse_keyword_list(st.session_state.get("manual_kw_input", ""))
+        picked = [normalize_tag(t) for t in (st.session_state.get("preset_kw_pick") or [])]
+        merged, seen = [], set()
+        for tag in manual + picked:
+            if tag and tag not in seen:
+                seen.add(tag)
+                merged.append(tag)
+        merged = merged[:MAX_TAGS_SOFT]
+        if not merged:
+            st.warning("Add at least one manual keyword or dropdown pick.")
         else:
-            st.session_state.keywords_draft = ", ".join(parsed)
-            st.session_state.keywords_box = st.session_state.keywords_draft
-            for tag in parsed:
+            for tag in merged:
                 if tag not in st.session_state.all_tags:
                     st.session_state.all_tags.append(tag)
-            st.session_state.sel_tags = parsed[:MAX_TAGS_SOFT]
+            st.session_state.final_keywords = merged
+            st.session_state.sel_tags = list(merged)
             st.rerun()
 
-    live_keywords = parse_keyword_list(st.session_state.get("keywords_box", ""))
-    active_from_box = (live_keywords or st.session_state.sel_tags)[:MAX_TAGS_SOFT]
+    final_kw = list(st.session_state.final_keywords or [])
+    if final_kw:
+        st.markdown("**Final keywords (locked for scrape)**")
+        st.code("  ".join(f"#{t}" for t in final_kw))
+        st.caption(
+            f"{len(final_kw)}/{MAX_TAGS_SOFT} tags · scrape keeps only posts whose "
+            "title/description contain these exactly (#tag or whole-word)."
+        )
+    else:
+        st.info("No final list yet. Build one from manual + dropdown picks.")
 
-    new_t = st.multiselect(
-        f"Quick pick (max {MAX_TAGS_SOFT})",
-        options=st.session_state.all_tags,
-        default=[t for t in active_from_box if t in st.session_state.all_tags] or st.session_state.all_tags[:1],
-        max_selections=MAX_TAGS_SOFT,
-        help="Optional helper. Whatever is in the text box above wins on Scrape.",
-        key="tag_multiselect",
-    )
-    if live_keywords:
-        st.session_state.sel_tags = live_keywords[:MAX_TAGS_SOFT]
-    elif new_t:
-        st.session_state.sel_tags = list(new_t)
-
-    new_p = st.multiselect(
+    # Platforms: start empty; only user selection counts (no silent YouTube Shorts+Videos default).
+    if st.session_state.pop("_reset_plat_pick", False) or "plat_pick" not in st.session_state:
+        st.session_state.plat_pick = list(st.session_state.sel_plats or [])
+    st.multiselect(
         "Platforms",
         ["Instagram Reels", "YouTube Shorts", "YouTube Videos"],
-        default=[p for p in st.session_state.sel_plats if p in (
-            "Instagram Reels", "YouTube Shorts", "YouTube Videos"
-        )] or ["YouTube Shorts"],
+        key="plat_pick",
+        help="Select exactly the platforms you want — nothing is auto-added.",
     )
-    if new_p != st.session_state.sel_plats:
-        st.session_state.sel_plats = new_p
+    # Read-only sync after widget (assignment to non-widget key is fine)
+    st.session_state.sel_plats = list(st.session_state.get("plat_pick") or [])
 
-    new_n = st.slider(
+    if "per_tag_slider" not in st.session_state:
+        st.session_state.per_tag_slider = min(st.session_state.per_tag, MAX_POSTS)
+    st.slider(
         "Posts per hashtag",
         min_value=10,
         max_value=MAX_POSTS,
-        value=min(st.session_state.per_tag, MAX_POSTS),
         step=10,
+        key="per_tag_slider",
     )
-    if new_n != st.session_state.per_tag:
-        st.session_state.per_tag = new_n
+    st.session_state.per_tag = int(st.session_state.per_tag_slider)
 
-    fresh_refresh = st.checkbox(
+    if "fresh_refresh_cb" not in st.session_state:
+        st.session_state.fresh_refresh_cb = st.session_state.fresh_refresh
+    st.checkbox(
         "Fresh scrape (replace stored data)",
-        value=st.session_state.fresh_refresh,
+        key="fresh_refresh_cb",
     )
-    st.session_state.fresh_refresh = fresh_refresh
+    st.session_state.fresh_refresh = bool(st.session_state.fresh_refresh_cb)
 
-    new_sort = st.selectbox(
+    if "sort_mode_sb" not in st.session_state:
+        st.session_state.sort_mode_sb = st.session_state.sort_mode
+    st.selectbox(
         "Sort grid by",
         SORT_OPTIONS,
-        index=SORT_OPTIONS.index(st.session_state.sort_mode)
-        if st.session_state.sort_mode in SORT_OPTIONS else 0,
+        key="sort_mode_sb",
     )
-    if new_sort != st.session_state.sort_mode:
-        st.session_state.sort_mode = new_sort
+    st.session_state.sort_mode = st.session_state.sort_mode_sb
 
     scrape_btn = st.button("Scrape Deep Feed", type="primary", use_container_width=True)
 
@@ -1538,19 +1605,17 @@ with st.sidebar:
         st.session_state.user_records = []
         st.rerun()
 
-sel_tags = st.session_state.sel_tags[:MAX_TAGS_SOFT]
+sel_tags = list(st.session_state.final_keywords or st.session_state.sel_tags)[:MAX_TAGS_SOFT]
 sel_plats = st.session_state.sel_plats
 per_n = min(st.session_state.per_tag, MAX_POSTS)
 
 # ── EXECUTE SCRAPE ────────────────────────────────────────────────────────────
 if scrape_btn:
-    # Re-read keywords box so scrape always uses what user typed
-    sel_tags = parse_keyword_list(st.session_state.get("keywords_box", ""))[:MAX_TAGS_SOFT] or sel_tags
+    sel_tags = list(st.session_state.final_keywords or [])[:MAX_TAGS_SOFT]
     st.session_state.sel_tags = sel_tags
-    st.session_state.keywords_draft = ", ".join(sel_tags)
 
     if not sel_tags:
-        st.error("Add at least one keyword/hashtag in the sidebar text box.")
+        st.error("Build a final keyword list first (manual + dropdown → Build final list).")
         st.stop()
     if not sel_plats:
         st.error("Pick at least one platform.")
@@ -1571,14 +1636,18 @@ if scrape_btn:
             prog_bar,
             use_ig_cookies=st.session_state.use_ig_cookies,
         )
+        raw_n = len(new_recs or [])
+        new_recs = filter_records_exact(new_recs or [], sel_tags)
         prog_bar.empty()
         if new_recs:
             save_user_records(new_recs, replace=st.session_state.fresh_refresh)
-            status_box.success(f"Scrape completed — {len(new_recs)} records.")
+            dropped = raw_n - len(new_recs)
+            extra = f" (dropped {dropped} without exact keyword match)" if dropped else ""
+            status_box.success(f"Scrape completed — {len(new_recs)} exact-match records{extra}.")
         else:
             status_box.warning(
-                "0 records. Guest IG may find nothing for rare tags — try YouTube Shorts/Videos, "
-                "or a broader keyword."
+                f"0 exact matches from {raw_n} scraped rows. "
+                "Posts must contain your keyword/#hashtag in title or description."
             )
         time.sleep(0.8)
         st.rerun()
@@ -1591,8 +1660,8 @@ if scrape_btn:
 all_data = get_user_records()
 if not all_data:
     st.info(
-        "No session data yet. Type keywords in the sidebar (e.g. `kurti, ethnicwear`), "
-        "pick platforms, then **Scrape Deep Feed**. Instagram runs without cookies by default."
+        "No session data yet. In the sidebar: add manual keywords and/or dropdown picks, "
+        "click **Build final list**, pick platforms, then **Scrape Deep Feed**."
     )
     with st.expander("How guest Instagram works"):
         st.markdown(
@@ -1601,7 +1670,7 @@ if not all_data:
 2. Discovery: public **`/popular/{tag}`** reel grid.
 3. **Card metadata** (likes, views, comments, creator, date, caption) comes from public mobile **embed + og:description** pages — same fields you cared about from GraphQL, without a session.
 4. Optional GraphQL cookie toggle only if embed misses something.
-5. Type keywords in the sidebar (comma-separated), then scrape.
+5. Build a **final keyword list** from manual + dropdown picks, then scrape.
             """
         )
     st.stop()
@@ -1618,9 +1687,15 @@ df["views"] = pd.to_numeric(df["views"], errors="coerce")
 df["likes"] = pd.to_numeric(df["likes"], errors="coerce")
 df["uploaded_at"] = pd.to_datetime(df["posted_on"], errors="coerce", utc=True)
 
-active_tags_set = {f"#{t.lower().strip('#')}" for t in sel_tags}
-df["hashtag_lower"] = df["hashtag"].astype(str).str.lower().str.strip()
-df_sel = df[df["hashtag_lower"].isin(active_tags_set)].copy() if active_tags_set else df.copy()
+# Exact keyword/#hashtag must appear in title or description (not just scrape stamp).
+if sel_tags:
+    _mask = df.apply(
+        lambda r: record_matches_keywords(r.to_dict(), sel_tags),
+        axis=1,
+    )
+    df_sel = df[_mask].copy()
+else:
+    df_sel = df.copy()
 
 st.markdown("---")
 qc1, qc2, qc3 = st.columns([1, 1, 1])
@@ -1628,15 +1703,14 @@ with qc1:
     cat_opts = ["All"] + sorted([str(c) for c in df_sel["category"].dropna().unique()]) if not df_sel.empty else ["All"]
     cf_val = st.selectbox("Filter Category", cat_opts, key="main_cat_filter")
 with qc2:
-    grid_sort = st.selectbox(
+    if "main_grid_sort" not in st.session_state:
+        st.session_state.main_grid_sort = st.session_state.sort_mode
+    st.selectbox(
         "Sort Grid By",
         SORT_OPTIONS,
-        index=SORT_OPTIONS.index(st.session_state.sort_mode),
         key="main_grid_sort",
     )
-    if grid_sort != st.session_state.sort_mode:
-        st.session_state.sort_mode = grid_sort
-        st.rerun()
+    st.session_state.sort_mode = st.session_state.main_grid_sort
 
 dff = df_sel.copy()
 if sel_plats:
