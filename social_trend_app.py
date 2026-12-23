@@ -1,4 +1,4 @@
-`"""
+"""
 Social Trend Tracker Pro
 - Cookie-optional Instagram: guest DOM + public discovery by default (no session cookies).
 - Optional IG cookies only when you explicitly enable them for richer GraphQL metadata.
@@ -2015,4 +2015,3 @@ with t_stats:
         st.bar_chart(cat_counts, x="category", y="posts")
     else:
         st.caption("No category data.")
-`
