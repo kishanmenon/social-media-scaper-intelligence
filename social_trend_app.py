@@ -330,6 +330,39 @@ def filter_records_exact(records: list, tags: list[str]) -> list:
     return [r for r in records if record_matches_keywords(r, tags)]
 
 
+def record_text_blob(rec: dict) -> str:
+    return " ".join(str(rec.get(k) or "") for k in ("title", "description", "hashtag"))
+
+
+def annotate_matched_keywords(rec: dict, tags: list[str]) -> dict:
+    """Stamp which final-list keywords actually appear in the post text."""
+    blob = record_text_blob(rec)
+    matched = [t for t in tags if text_has_exact_tag(blob, t)]
+    out = dict(rec)
+    out["matched_keywords"] = matched
+    if matched and (not out.get("hashtag") or str(out.get("hashtag")).startswith("#")):
+        # Prefer the first exact text match for grouping/stats
+        out["hashtag"] = f"#{matched[0]}"
+    return out
+
+
+def count_by_hashtag(records: list, tags: list[str]) -> dict[str, int]:
+    counts = {t: 0 for t in tags}
+    for rec in records:
+        blob = record_text_blob(rec)
+        matched = rec.get("matched_keywords")
+        if isinstance(matched, list) and matched:
+            for t in matched:
+                tt = normalize_tag(t)
+                if tt in counts:
+                    counts[tt] += 1
+            continue
+        for t in tags:
+            if text_has_exact_tag(blob, t):
+                counts[t] += 1
+    return counts
+
+
 # ── SESSION DATA ──────────────────────────────────────────────────────────────
 def get_user_records():
     if "user_records" not in st.session_state:
@@ -1339,13 +1372,16 @@ def execute_sync_scrape(hashtags, platforms, per_tag, status_box, progress_bar, 
                     float(i / total_tags),
                     f"Hashtag {i + 1}/{total_tags}: #{clean_tag}",
                 )
+            if status_box:
+                status_box.info(f"🔎 Scraping final-list tag {i + 1}/{total_tags}: #{clean_tag}")
 
+            tag_rows = []
             if "Instagram Reels" in platforms:
                 try:
                     ig_items = scrape_ig_guest_sync(
                         ctx, clean_tag, per_tag, status_box, use_cookies=use_ig_cookies
                     )
-                    all_results.extend(ig_items)
+                    tag_rows.extend(ig_items)
                 except Exception as e:
                     if status_box:
                         status_box.error(f"IG #{clean_tag}: {e}")
@@ -1358,10 +1394,21 @@ def execute_sync_scrape(hashtags, platforms, per_tag, status_box, progress_bar, 
                         ctx, clean_tag, per_tag, status_box,
                         fetch_shorts, fetch_videos, yt_req_cookies,
                     )
-                    all_results.extend(yt_items)
+                    tag_rows.extend(yt_items)
                 except Exception as e:
                     if status_box:
                         status_box.error(f"YT #{clean_tag}: {e}")
+
+            # Keep only posts whose text contains THIS final-list keyword/hashtag exactly
+            before = len(tag_rows)
+            tag_rows = filter_records_exact(tag_rows, [clean_tag])
+            tag_rows = [annotate_matched_keywords(r, [clean_tag]) for r in tag_rows]
+            if status_box:
+                status_box.caption(
+                    f"#{clean_tag}: {len(tag_rows)} exact matches "
+                    f"(from {before} scraped for this tag)"
+                )
+            all_results.extend(tag_rows)
 
         try:
             ctx.close()
@@ -1548,10 +1595,11 @@ with st.sidebar:
     final_kw = list(st.session_state.final_keywords or [])
     if final_kw:
         st.markdown("**Final keywords (locked for scrape)**")
-        st.code("  ".join(f"#{t}" for t in final_kw))
+        # One tag per line — avoids wrap looking like truncated tags
+        st.code("\n".join(f"#{t}" for t in final_kw))
         st.caption(
-            f"{len(final_kw)}/{MAX_TAGS_SOFT} tags · scrape keeps only posts whose "
-            "title/description contain these exactly (#tag or whole-word)."
+            f"{len(final_kw)}/{MAX_TAGS_SOFT} tags · each tag is scraped separately; "
+            "only posts with that exact #tag/keyword in title/description are kept."
         )
     else:
         st.info("No final list yet. Build one from manual + dropdown picks.")
@@ -1636,19 +1684,24 @@ if scrape_btn:
             prog_bar,
             use_ig_cookies=st.session_state.use_ig_cookies,
         )
-        raw_n = len(new_recs or [])
-        new_recs = filter_records_exact(new_recs or [], sel_tags)
+        # Per-tag exact filter already applied inside execute_sync_scrape
+        new_recs = [annotate_matched_keywords(r, sel_tags) for r in (new_recs or [])]
         prog_bar.empty()
         if new_recs:
             save_user_records(new_recs, replace=st.session_state.fresh_refresh)
-            dropped = raw_n - len(new_recs)
-            extra = f" (dropped {dropped} without exact keyword match)" if dropped else ""
-            status_box.success(f"Scrape completed — {len(new_recs)} exact-match records{extra}.")
+            by_tag = count_by_hashtag(new_recs, sel_tags)
+            breakdown = " · ".join(f"#{t}: {by_tag.get(t, 0)}" for t in sel_tags)
+            status_box.success(
+                f"Scrape completed — {len(new_recs)} exact-match records across "
+                f"{len(sel_tags)} final-list tags. {breakdown}"
+            )
+            st.session_state.last_scrape_by_tag = by_tag
         else:
             status_box.warning(
-                f"0 exact matches from {raw_n} scraped rows. "
-                "Posts must contain your keyword/#hashtag in title or description."
+                "0 exact matches across the final list. "
+                "Each tag is scraped on its own; posts must contain that #tag/keyword in title/description."
             )
+            st.session_state.last_scrape_by_tag = {t: 0 for t in sel_tags}
         time.sleep(0.8)
         st.rerun()
     except Exception as e:
@@ -1854,6 +1907,40 @@ with t_stats:
         st.metric("YouTube Shorts", len(dff[dff["platform"] == "YouTube Shorts"]))
     with s4:
         st.metric("YouTube Videos", len(dff[dff["platform"] == "YouTube Videos"]))
+
+    st.divider()
+    st.markdown("#### Stats by final-list hashtag / keyword")
+    tags_for_stats = sel_tags or list(st.session_state.final_keywords or [])
+    if tags_for_stats and not dff.empty:
+        rows = []
+        recs = dff.to_dict(orient="records")
+        by_tag = count_by_hashtag(recs, tags_for_stats)
+        for t in tags_for_stats:
+            tag_recs = [r for r in recs if text_has_exact_tag(record_text_blob(r), t)]
+            rows.append({
+                "hashtag": f"#{t}",
+                "posts": by_tag.get(t, 0),
+                "instagram": sum(1 for r in tag_recs if r.get("platform") == "Instagram Reels"),
+                "yt_shorts": sum(1 for r in tag_recs if r.get("platform") == "YouTube Shorts"),
+                "yt_videos": sum(1 for r in tag_recs if r.get("platform") == "YouTube Videos"),
+                "views_sum": int(sum(float(r.get("views") or 0) for r in tag_recs)),
+                "likes_sum": int(sum(float(r.get("likes") or 0) for r in tag_recs)),
+            })
+        tag_df = pd.DataFrame(rows)
+        st.dataframe(tag_df, use_container_width=True, hide_index=True)
+        st.bar_chart(tag_df.set_index("hashtag")["posts"])
+        last = st.session_state.get("last_scrape_by_tag") or {}
+        if last:
+            st.caption(
+                "Last scrape exact matches: "
+                + " · ".join(f"#{k}: {v}" for k, v in last.items())
+            )
+    else:
+        st.info("No final-list tags or matching posts yet.")
+
     st.divider()
     st.markdown("#### Top Categories by Items")
-    st.bar_chart(dff["category"].value_counts())
+    if not dff.empty:
+        st.bar_chart(dff["category"].value_counts())
+    else:
+        st.caption("No category data.")
