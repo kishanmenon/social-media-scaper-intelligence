@@ -49,6 +49,11 @@ IG_MID = secret("IG_MID") or secret("MID") or secret("mid")
 IG_COOKIE = secret("IG_COOKIE")
 YT_COOKIE = secret("YT_COOKIE")
 
+# Hard run limits (safe-account defaults)
+MAX_HASHTAGS = 2
+MAX_POSTS_SAFE = 40
+MAX_POSTS_HARD = 100
+
 # Only these names are sent to Instagram. Google/YouTube cookies mixed into
 # IG_COOKIE cause login↔explore redirect loops (ERR_TOO_MANY_REDIRECTS).
 _IG_COOKIE_ALLOW = {
@@ -114,11 +119,45 @@ def ig_cookie_map() -> dict:
 
 
 def cookies_for_playwright(jar: dict, base_url: str) -> list:
-    return [
-        {"name": k, "value": v, "url": base_url, "path": "/"}
-        for k, v in jar.items()
-        if k and v is not None and str(v).strip() != ""
-    ]
+    """
+    Playwright rule: use `url` OR (`domain` + `path`) — never mix url with path.
+    We use url-only so IG/YT jars never trip Cookie should have either url or path.
+    """
+    out = []
+    for k, v in jar.items():
+        if not k or v is None:
+            continue
+        name = str(k).strip()
+        val = str(v).strip().strip('"').strip("'")
+        if not name or not val:
+            continue
+        # Cookie names: RFC-ish; skip garbage that blows up add_cookies
+        if not re.match(r"^[\w\-_.]+$", name):
+            continue
+        # Strip CR/LF that Streamlit secrets sometimes keep
+        val = re.sub(r"[\r\n\t]", "", val)
+        out.append({"name": name, "value": val, "url": base_url})
+    return out
+
+
+def inject_cookies_safe(ctx, cookies: list, status_box=None) -> int:
+    """Add cookies one at a time so one bad YT cookie cannot kill the whole IG jar."""
+    ok = 0
+    errors = []
+    for c in cookies:
+        try:
+            ctx.add_cookies([c])
+            ok += 1
+        except Exception as e:
+            errors.append(f"{c.get('name')}: {e}")
+    if status_box and errors and ok == 0:
+        status_box.error(
+            "Cookie Injection Error: all cookies failed. "
+            f"First: {errors[0]}"
+        )
+    elif status_box and errors:
+        status_box.caption(f"Skipped {len(errors)} bad cookie(s); injected {ok}.")
+    return ok
 
 
 def ig_cookie_header(jar: dict | None = None) -> str:
@@ -587,7 +626,15 @@ def enrich_yt_video_likes(records, clean_tag, session, status_container=None, sa
     return enriched
 
 
-def _mark_ig_cooldown(hours: float = 24.0, reason: str = ""):
+def _clear_ig_cooldown():
+    try:
+        st.session_state.ig_cooldown_until = None
+        st.session_state.ig_cooldown_reason = ""
+    except Exception:
+        pass
+
+
+def _mark_ig_cooldown(hours: float = 6.0, reason: str = ""):
     until = datetime.now(timezone.utc) + timedelta(hours=hours)
     try:
         st.session_state.ig_cooldown_until = until.isoformat()
@@ -610,12 +657,33 @@ def _ig_cooldown_active() -> tuple[bool, str]:
             until = until.replace(tzinfo=timezone.utc)
         now = datetime.now(timezone.utc)
         if now < until:
-            reason = st.session_state.get("ig_cooldown_reason", "")
+            reason = str(st.session_state.get("ig_cooldown_reason", "") or "")
             mins = int((until - now).total_seconds() // 60)
+            # Old false-positive cooldowns were 24–48h; auto-clear leftovers > 8h
+            if mins > 8 * 60:
+                _clear_ig_cooldown()
+                return False, ""
             return True, f"IG cooldown active (~{mins}m left). {reason}"
     except Exception:
+        _clear_ig_cooldown()
         return False, ""
     return False, ""
+
+
+def _ig_url_is_checkpoint(url: str) -> bool:
+    u = (url or "").lower()
+    return any(x in u for x in ("/challenge/", "/checkpoint/", "/accounts/suspended", "/consent/"))
+
+
+def _ig_page_looks_checkpoint(page) -> bool:
+    """URL-only + visible title. Never scan full HTML — 'challenge' appears in IG JS bundles."""
+    if _ig_url_is_checkpoint(page.url):
+        return True
+    try:
+        title = (page.title() or "").lower()
+    except Exception:
+        title = ""
+    return any(x in title for x in ("suspicious", "confirm it's you", "confirm your identity", "suspended"))
 
 
 def _ig_open_tag_page(page, clean_tag, status_container=None, safe_mode=True) -> bool:
@@ -627,16 +695,15 @@ def _ig_open_tag_page(page, clean_tag, status_container=None, safe_mode=True) ->
     # 1) Session warm-up (required so explore/tags doesn't bounce login↔explore)
     try:
         page.goto("https://www.instagram.com/", wait_until="domcontentloaded", timeout=35000)
-        _jitter_sleep(2.5, 4.0) if safe_mode else time.sleep(1.5)
+        _jitter_sleep(2.0, 3.0) if safe_mode else time.sleep(1.5)
     except Exception as e:
         err = str(e)
         if "ERR_TOO_MANY_REDIRECTS" in err:
-            _mark_ig_cooldown(36, "Redirect loop on IG homepage — cookies incomplete or session flagged.")
+            _mark_ig_cooldown(6, "Redirect loop on IG homepage — refresh IG_* cookies.")
             if status_container:
                 status_container.error(
-                    "🛑 IG redirect loop on homepage. Paste a fresh full `IG_COOKIE` "
-                    "(sessionid + csrftoken + ds_user_id + mid from the same browser). "
-                    "Cool down 24–36h before retrying."
+                    "🛑 IG redirect loop on homepage. Refresh IG_SESSIONID / IG_CSRFTOKEN / "
+                    "IG_DS_USER_ID / IG_MID from the same browser session, then Clear IG cooldown."
                 )
             return False
         if status_container:
@@ -646,20 +713,17 @@ def _ig_open_tag_page(page, clean_tag, status_container=None, safe_mode=True) ->
     if "login" in page.url or "accounts/login" in page.url:
         if status_container:
             status_container.warning(
-                "⚠️ IG session not logged in. Set `IG_COOKIE` (full) or matching "
-                "`IG_SESSIONID` + `IG_CSRFTOKEN` + `ds_user_id` from one browser session."
+                "⚠️ IG session not logged in. Check IG_SESSIONID + IG_CSRFTOKEN + IG_DS_USER_ID."
             )
         return False
 
-    page_html = ""
-    try:
-        page_html = page.content().lower()
-    except Exception:
-        pass
-    if "challenge" in page_html or "checkpoint" in page.url:
-        _mark_ig_cooldown(48, "Checkpoint/challenge on warm-up.")
+    if _ig_page_looks_checkpoint(page):
+        _mark_ig_cooldown(6, "Real checkpoint URL/title on warm-up.")
         if status_container:
-            status_container.error("🛑 IG checkpoint/challenge. Cool down 48h — do not scrape.")
+            status_container.error(
+                "🛑 IG checkpoint page. Open Instagram in a normal browser, pass the check, "
+                "refresh cookies, Clear IG cooldown, then retry."
+            )
         return False
 
     # 2) Tag URLs — try classic explore, then reels tab, then keyword search
@@ -672,18 +736,17 @@ def _ig_open_tag_page(page, clean_tag, status_container=None, safe_mode=True) ->
     for url in candidates:
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=35000)
-            _jitter_sleep(2.0, 3.5) if safe_mode else time.sleep(1.5)
+            _jitter_sleep(1.8, 2.8) if safe_mode else time.sleep(1.5)
 
             if "login" in page.url or "accounts/login" in page.url:
                 last_err = "login wall"
                 continue
-            if "challenge" in page.url or "checkpoint" in page.url:
-                _mark_ig_cooldown(48, "Checkpoint on tag page.")
+            if _ig_page_looks_checkpoint(page):
+                _mark_ig_cooldown(6, "Checkpoint on tag page.")
                 if status_container:
-                    status_container.error("🛑 IG checkpoint on tag page. Cool down 48h.")
+                    status_container.error("🛑 IG checkpoint on tag page. Refresh cookies after verifying in browser.")
                 return False
 
-            # Need at least one reel/post link or a main grid
             try:
                 n = page.locator("a[href*='/reel/'], a[href*='/p/']").count()
             except Exception:
@@ -694,16 +757,10 @@ def _ig_open_tag_page(page, clean_tag, status_container=None, safe_mode=True) ->
         except Exception as e:
             last_err = str(e)
             if "ERR_TOO_MANY_REDIRECTS" in last_err:
-                _mark_ig_cooldown(
-                    36,
-                    "ERR_TOO_MANY_REDIRECTS on tag page — session flagged or cookie jar incomplete.",
-                )
+                _mark_ig_cooldown(6, "ERR_TOO_MANY_REDIRECTS on tag page.")
                 if status_container:
                     status_container.error(
-                        f"🛑 IG #{clean_tag}: redirect loop (ERR_TOO_MANY_REDIRECTS). "
-                        "This usually means the session is soft-banned or cookies are incomplete. "
-                        "Stop scraping this account for 24–36h; refresh `IG_COOKIE` from a normal "
-                        "browser login after cooldown."
+                        f"🛑 IG #{clean_tag}: redirect loop. Refresh IG cookies, Clear cooldown, retry once."
                     )
                 return False
             continue
@@ -735,12 +792,11 @@ def scrape_ig_deep_sync(ctx, tag, limit=500, status_container=None, safe_mode=Tr
     guard = IgScrapeGuard()
 
     # Same-account: small bursts + long pauses (shadowban protection)
-    scroll_pause = (2.8, 5.0) if safe_mode else (1.0, 1.4)
-    meta_pause = (2.2, 4.0) if safe_mode else (0.08, 0.15)
+    scroll_pause = (1.6, 2.6) if safe_mode else (0.9, 1.3)
+    meta_pause = (2.0, 3.5) if safe_mode else (0.08, 0.15)
     # Cap GraphQL hard in safe mode — grid fallback still preserves yield
+    limit = min(int(limit), MAX_POSTS_SAFE if safe_mode else MAX_POSTS_HARD)
     graphql_budget = min(limit, 40 if safe_mode else limit)
-    if safe_mode:
-        limit = min(limit, 60)
 
     try:
         if not _ig_open_tag_page(page, clean_tag, status_container, safe_mode=safe_mode):
@@ -753,11 +809,23 @@ def scrape_ig_deep_sync(ctx, tag, limit=500, status_container=None, safe_mode=Tr
         no_new_items_count = 0
 
         for _scroll_idx in range(max_scroll_attempts):
-            # Human-ish: small scroll steps, not one jump to bottom every tick
-            if safe_mode:
-                page.evaluate("window.scrollBy(0, Math.floor(window.innerHeight * 0.85))")
-            else:
-                page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            # Smooth multi-step scroll (avoids jumpy single jumps that stall lazy-load)
+            try:
+                page.evaluate(
+                    """() => {
+                        const step = Math.max(180, Math.floor(window.innerHeight * 0.35));
+                        const n = 6;
+                        let i = 0;
+                        const tick = () => {
+                            window.scrollBy({ top: step, left: 0, behavior: 'smooth' });
+                            i += 1;
+                            if (i < n) setTimeout(tick, 90);
+                        };
+                        tick();
+                    }"""
+                )
+            except Exception:
+                page.evaluate("window.scrollBy(0, Math.floor(window.innerHeight * 0.7))")
             _jitter_sleep(*scroll_pause)
 
             links = grid_scope.locator("a[href*='/reel/'], a[href*='/p/']").all()
@@ -1126,36 +1194,35 @@ def execute_sync_scrape(hashtags, platforms, per_tag, status_box, progress_bar, 
         cks.extend(cookies_for_playwright(yt_req_cookies, "https://www.youtube.com"))
 
         if cks:
-            try:
-                ctx.add_cookies(cks)
-            except Exception as e:
-                if status_box:
-                    status_box.error(f"Cookie Injection Error: Check format in secrets. Details: {e}")
-
-        # Safe mode: at most 2 IG hashtags per run (YT can still use the full list)
-        ig_tags = list(hashtags)
-        if safe_mode and "Instagram Reels" in platforms and len(ig_tags) > 2:
+            n_ok = inject_cookies_safe(ctx, cks, status_box)
             if status_box:
-                status_box.warning(
-                    "🛡️ Safe Mode: only scraping IG for the first 2 hashtags this run "
-                    "(reduces shadowban risk). YouTube still uses all selected tags."
+                status_box.caption(f"Cookies injected: {n_ok}/{len(cks)}")
+            if n_ok == 0 and status_box:
+                status_box.error(
+                    "Cookie injection failed for all cookies. Check IG_* / YT_COOKIE values "
+                    "(no quotes inside values, no empty keys)."
                 )
-            ig_tags = ig_tags[:2]
 
-        total_tags = len(hashtags)
+        # Hard-cap tags + posts every run
+        hashtags = list(hashtags)[:MAX_HASHTAGS]
+        per_cap = MAX_POSTS_SAFE if safe_mode else MAX_POSTS_HARD
+        per_tag = min(int(per_tag), per_cap)
+        ig_tags = list(hashtags)
+
+        total_tags = max(len(hashtags), 1)
         for i, tag in enumerate(hashtags):
             clean_tag = tag.lower().strip("#")
             if progress_bar:
                 progress_bar.progress(
                     float(i / total_tags),
-                    f"Processing hashtag {i + 1}/{total_tags}: #{clean_tag}",
+                    f"Hashtag {i + 1}/{total_tags}: #{clean_tag} (≤{per_tag} posts)",
                 )
 
             if "Instagram Reels" in platforms and tag in ig_tags and ig_jar.get("sessionid"):
                 cooling, cool_msg = _ig_cooldown_active()
                 if cooling:
                     if status_box:
-                        status_box.warning(f"🛡️ Skipping IG: {cool_msg}")
+                        status_box.warning(f"Skipping IG: {cool_msg}")
                 else:
                     try:
                         ig_items = scrape_ig_deep_sync(
@@ -1165,7 +1232,7 @@ def execute_sync_scrape(hashtags, platforms, per_tag, status_box, progress_bar, 
                     except Exception as e:
                         print(f"Error on IG #{clean_tag}: {e}")
                     if safe_mode and i + 1 < len(ig_tags):
-                        _jitter_sleep(10.0, 18.0)  # long cool-down between IG hashtags
+                        _jitter_sleep(8.0, 14.0)
 
             fetch_shorts = "YouTube Shorts" in platforms
             fetch_videos = "YouTube Videos" in platforms
@@ -1214,11 +1281,11 @@ SORT_OPTIONS = [
 if "all_tags" not in st.session_state:
     st.session_state.all_tags = list(BASE_TAGS)
 if "sel_tags" not in st.session_state:
-    st.session_state.sel_tags = BASE_TAGS[:1]  # one tag by default — safer for same-account IG
+    st.session_state.sel_tags = BASE_TAGS[:1]
 if "sel_plats" not in st.session_state:
-    st.session_state.sel_plats = ["Instagram Reels", "YouTube Shorts", "YouTube Videos"]
+    st.session_state.sel_plats = ["Instagram Reels"]
 if "per_tag" not in st.session_state:
-    st.session_state.per_tag = 40  # safe default (was 500 — too aggressive for same account)
+    st.session_state.per_tag = 20
 if "sort_mode" not in st.session_state:
     st.session_state.sort_mode = "Engagement ↓"
 if "fresh_refresh" not in st.session_state:
@@ -1229,168 +1296,219 @@ if "ig_cooldown_until" not in st.session_state:
     st.session_state.ig_cooldown_until = None
 if "ig_cooldown_reason" not in st.session_state:
     st.session_state.ig_cooldown_reason = ""
+if "custom_tag_draft" not in st.session_state:
+    st.session_state.custom_tag_draft = ""
+
+# Clamp persisted limits (stops runaway old session state)
+st.session_state.sel_tags = [t for t in st.session_state.sel_tags if t in st.session_state.all_tags][:MAX_HASHTAGS]
+if not st.session_state.sel_tags:
+    st.session_state.sel_tags = BASE_TAGS[:1]
+st.session_state.per_tag = int(min(max(10, st.session_state.per_tag), MAX_POSTS_HARD))
+if st.session_state.safe_mode:
+    st.session_state.per_tag = min(st.session_state.per_tag, MAX_POSTS_SAFE)
+
+# Drop stale multi-day cooldowns from older builds
+_ig_cooldown_active()
 
 # ── STYLES ────────────────────────────────────────────────────────────────────
 st.markdown(
     """
 <meta name="referrer" content="no-referrer">
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
-*{font-family:'Inter',sans-serif!important;}
-.block-container{padding:1.2rem 2rem!important;max-width:1400px!important;}
-.hero{background:linear-gradient(135deg,#0f172a,#312e81);border-radius:12px;padding:20px 28px;margin-bottom:14px;}
-.hero-t{font-size:20px;font-weight:700;color:#f8fafc;}
-.hero-s{font-size:11px;color:#a5b4fc;}
-.tb{position:relative;background:#111;border-radius:8px 8px 0 0;overflow:hidden;}
-.tb img{width:100%;height:150px;object-fit:cover;display:block;}
-.cb{padding:8px 10px 10px;background:#fff;border-radius:0 0 8px 8px;box-shadow:0 2px 8px rgba(0,0,0,.09);}
-.ct{font-size:11.5px;font-weight:600;color:#1e293b;line-height:1.3;margin:4px 0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;}
-.cm{font-size:10.5px;color:#64748b;margin:2px 0;}
-.pb-ig{display:inline-block;padding:2px 6px;border-radius:4px;font-size:8.5px;font-weight:700;color:#fff;background:#e1306c;}
-.pb-yts{display:inline-block;padding:2px 6px;border-radius:4px;font-size:8.5px;font-weight:700;color:#fff;background:#ff0000;}
-.pb-ytv{display:inline-block;padding:2px 6px;border-radius:4px;font-size:8.5px;font-weight:700;color:#fff;background:#cc0000;}
-.ca{display:inline-block;padding:2px 8px;border-radius:11px;font-size:9.5px;background:#f0f4ff;color:#4361ee;margin-top:4px;}
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap');
+html, body, [class*="css"] { font-family: 'DM Sans', sans-serif !important; }
+.block-container { padding: 1rem 1.5rem 2rem !important; max-width: 1280px !important; }
+section[data-testid="stSidebar"] {
+  overflow-y: auto !important;
+  scroll-behavior: smooth !important;
+}
+section[data-testid="stSidebar"] .block-container { padding-top: 1rem !important; }
+section[data-testid="stSidebar"] [data-baseweb="select"] { max-width: 100% !important; }
+section[data-testid="stSidebar"] .stMultiSelect { margin-bottom: 0.4rem !important; }
+div[data-testid="stVerticalBlock"] > div { gap: 0.35rem; }
+.hero {
+  background: linear-gradient(135deg, #0f172a 0%, #1e3a5f 55%, #312e81 100%);
+  border-radius: 14px; padding: 18px 22px; margin-bottom: 12px;
+}
+.hero-t { font-size: 1.25rem; font-weight: 700; color: #f8fafc; letter-spacing: -0.02em; }
+.hero-s { font-size: 0.75rem; color: #a5b4fc; margin-top: 4px; }
+.tb { position: relative; background: #111; border-radius: 8px 8px 0 0; overflow: hidden; }
+.tb img { width: 100%; height: 150px; object-fit: cover; display: block; }
+.cb {
+  padding: 8px 10px 10px; background: #fff; border-radius: 0 0 8px 8px;
+  box-shadow: 0 2px 8px rgba(0,0,0,.08);
+}
+.ct {
+  font-size: 11.5px; font-weight: 600; color: #1e293b; line-height: 1.3; margin: 4px 0;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.cm { font-size: 10.5px; color: #64748b; margin: 2px 0; }
+.pb-ig, .pb-yts, .pb-ytv {
+  display: inline-block; padding: 2px 6px; border-radius: 4px;
+  font-size: 8.5px; font-weight: 700; color: #fff;
+}
+.pb-ig { background: #e1306c; }
+.pb-yts { background: #ff0000; }
+.pb-ytv { background: #cc0000; }
+.ca {
+  display: inline-block; padding: 2px 8px; border-radius: 11px;
+  font-size: 9.5px; background: #f0f4ff; color: #4361ee; margin-top: 4px;
+}
 </style>""",
     unsafe_allow_html=True,
 )
 
 st.markdown(
-    '<div class="hero"><div class="hero-t">📱 Social Trend Tracker Pro</div>'
-    '<div class="hero-s">Same-Account Safe Mode • Native Endpoints • Exact Metadata Matching</div></div>',
+    '<div class="hero"><div class="hero-t">Social Trend Tracker Pro</div>'
+    '<div class="hero-s">Safe Mode · Limited tags · Exact metadata</div></div>',
     unsafe_allow_html=True,
 )
 
-# ── SIDEBAR ───────────────────────────────────────────────────────────────────
+# ── SIDEBAR (form = no mid-click select/deselect flicker) ─────────────────────
 with st.sidebar:
-    st.title("⚙️ Controls")
+    st.header("Controls")
 
     _ig_st = ig_secrets_status()
     if not _ig_st["has_sessionid"]:
-        st.warning("⚠️ No IG `sessionid`. Set secrets: sessionid + csrftoken + ds_user_id (mid optional).")
+        st.warning("Set IG_SESSIONID + IG_CSRFTOKEN + IG_DS_USER_ID + IG_MID in secrets.")
     else:
-        bits = [
-            "sessionid ✓" if _ig_st["has_sessionid"] else "sessionid ✗",
-            "csrftoken ✓" if _ig_st["has_csrftoken"] else "csrftoken ✗",
-            "ds_user_id ✓" if _ig_st["has_ds_user_id"] else "ds_user_id ✗",
-            "mid ✓" if _ig_st["has_mid"] else "mid (optional, auto)",
-        ]
-        st.caption("IG cookies: " + " · ".join(bits))
-        if not _ig_st["has_csrftoken"] or not _ig_st["has_ds_user_id"]:
-            st.warning("Add matching `csrftoken` + `ds_user_id` from the same browser session.")
-        if not _ig_st["has_mid"]:
-            st.caption("`mid` is optional — Instagram sets it on warm-up. You do not need to paste it.")
-    if _ig_st["dropped_google"]:
-        st.warning(
-            "Stripped Google/YouTube cookies from the IG jar: "
-            + ", ".join(_ig_st["dropped_google"][:8])
-            + ". Those belong in `YT_COOKIE` only — mixing them causes redirect loops."
+        st.success(
+            "IG cookies: "
+            + " · ".join([
+                "sessionid ✓" if _ig_st["has_sessionid"] else "sessionid ✗",
+                "csrftoken ✓" if _ig_st["has_csrftoken"] else "csrftoken ✗",
+                "ds_user_id ✓" if _ig_st["has_ds_user_id"] else "ds_user_id ✗",
+                "mid ✓" if _ig_st["has_mid"] else "mid ✗",
+            ])
         )
+        if not (_ig_st["has_csrftoken"] and _ig_st["has_ds_user_id"] and _ig_st["has_mid"]):
+            st.warning("Fill all four IG secrets from the same browser session.")
+    if _ig_st["dropped_google"]:
+        st.warning("Google cookies were stripped from IG jar — put them in YT_COOKIE only.")
     if not YT_COOKIE:
-        st.info("ℹ️ YT_COOKIE missing (optional). Do not put Google cookies into IG secrets.")
+        st.caption("YT_COOKIE empty — fine for Instagram-only runs.")
 
     cooling, cool_msg = _ig_cooldown_active()
     if cooling:
-        st.error(f"🛡️ {cool_msg}")
-        if st.button("Clear IG cooldown (I refreshed cookies)"):
-            st.session_state.ig_cooldown_until = None
-            st.session_state.ig_cooldown_reason = ""
+        st.error(cool_msg)
+        if st.button("Clear IG cooldown", use_container_width=True, type="primary"):
+            _clear_ig_cooldown()
             st.rerun()
 
-    safe_mode = st.toggle(
-        "🛡️ Same-Account Safe Mode",
-        value=st.session_state.safe_mode,
-        help=(
-            "Keeps personal IG cookies usable: slower scrolls, ~2–4s GraphQL jitter, "
-            "max ~40 metadata calls/tag (≤60 posts), max 2 IG hashtags/run, "
-            "auto cooldown on redirect loops / checkpoints. IG+Shorts extract logic unchanged."
-        ),
-    )
-    st.session_state.safe_mode = safe_mode
+    # Custom tags: button-gated so typing does not fight multiselect
+    c1, c2 = st.columns([3, 1])
+    with c1:
+        st.text_input(
+            "Add custom tags",
+            placeholder="kurti, ethnicwear",
+            label_visibility="collapsed",
+            key="custom_tag_box",
+        )
+    with c2:
+        add_tags_btn = st.button("Add", use_container_width=True)
+    if add_tags_btn and str(st.session_state.get("custom_tag_box", "")).strip():
+        for tag in [
+            t.strip().lower().lstrip("#").replace(" ", "")
+            for t in str(st.session_state.custom_tag_box).split(",")
+            if t.strip()
+        ]:
+            if tag and tag not in st.session_state.all_tags:
+                st.session_state.all_tags.append(tag)
+        st.session_state.custom_tag_box = ""
+        st.rerun()
 
-    if safe_mode:
-        st.caption(
-            "Safe mode: 1–2 hashtags · ≤40–60 posts/tag · full IG_COOKIE · "
-            "cool down 24–48h after redirect/checkpoint · don't browse IG on the same IP while scraping."
+    with st.form("scrape_controls", clear_on_submit=False):
+        safe_mode = st.toggle(
+            "Same-Account Safe Mode",
+            value=st.session_state.safe_mode,
+            help=f"Max {MAX_HASHTAGS} hashtags, max {MAX_POSTS_SAFE} posts/tag, paced IG requests.",
+        )
+        fresh_refresh = st.checkbox(
+            "Fresh scrape (replace stored data)",
+            value=st.session_state.fresh_refresh,
+        )
+        ignore_cooldown = st.checkbox(
+            "Ignore IG cooldown this run",
+            value=False,
+            help="Use after you refreshed IG_* cookies and cleared a false checkpoint.",
         )
 
-    fresh_refresh = st.checkbox(
-        "🔄 Fresh Scrape (Replace Stored Data)",
-        value=st.session_state.fresh_refresh,
-        help="Wipes previous data on each run so results only contain exact matches for your current tags.",
-    )
-    st.session_state.fresh_refresh = fresh_refresh
+        # Cap options shown; form commits only on submit → no self-deselect
+        tag_options = list(st.session_state.all_tags)
+        default_tags = [t for t in st.session_state.sel_tags if t in tag_options][:MAX_HASHTAGS]
+        new_t = st.multiselect(
+            f"Hashtags (max {MAX_HASHTAGS})",
+            options=tag_options,
+            default=default_tags,
+            max_selections=MAX_HASHTAGS,
+        )
+        plat_opts = ["Instagram Reels", "YouTube Shorts", "YouTube Videos"]
+        default_plats = [p for p in st.session_state.sel_plats if p in plat_opts] or ["Instagram Reels"]
+        new_p = st.multiselect(
+            "Platforms",
+            options=plat_opts,
+            default=default_plats,
+        )
 
-    custom_input = st.text_input("+ Custom Tags (comma-separated)", placeholder="kurtilovers, kurti, ethnicwear")
-    if custom_input:
-        parsed_tags = [
-            t.strip().lower().lstrip("#").replace(" ", "")
-            for t in custom_input.split(",")
-            if t.strip()
-        ]
-        added_new = False
-        for tag in parsed_tags:
-            if tag:
-                if tag not in st.session_state.all_tags:
-                    st.session_state.all_tags.append(tag)
-                if tag not in st.session_state.sel_tags:
-                    st.session_state.sel_tags.append(tag)
-                    added_new = True
-        if added_new:
-            st.rerun()
+        slider_max = MAX_POSTS_SAFE if safe_mode else MAX_POSTS_HARD
+        slider_val = min(st.session_state.per_tag, slider_max)
+        new_n = st.slider(
+            "Posts per hashtag",
+            min_value=10,
+            max_value=slider_max,
+            value=slider_val,
+            step=5,
+        )
+        new_sort = st.selectbox(
+            "Sort grid by",
+            SORT_OPTIONS,
+            index=SORT_OPTIONS.index(st.session_state.sort_mode)
+            if st.session_state.sort_mode in SORT_OPTIONS
+            else 0,
+        )
+        scrape_btn = st.form_submit_button("Scrape Deep Feed", type="primary", use_container_width=True)
 
-    new_t = st.multiselect("Hashtags", options=st.session_state.all_tags, default=st.session_state.sel_tags)
-    if new_t != st.session_state.sel_tags:
-        st.session_state.sel_tags = new_t
-
-    new_p = st.multiselect(
-        "Platforms & Content Types",
-        ["Instagram Reels", "YouTube Shorts", "YouTube Videos"],
-        default=st.session_state.sel_plats,
-    )
-    if new_p != st.session_state.sel_plats:
-        st.session_state.sel_plats = new_p
-
-    default_per = min(st.session_state.per_tag, 60) if safe_mode and st.session_state.per_tag > 60 else st.session_state.per_tag
-    new_n = st.slider("Posts PER HASHTAG per content type", 10, 500, default_per, step=10)
-    if safe_mode and new_n > 60:
-        st.caption("⚠️ Safe Mode: IG will hard-cap at 60 posts/tag even if the slider is higher.")
-    if new_n != st.session_state.per_tag:
-        st.session_state.per_tag = new_n
-
-    st.divider()
-    new_sort = st.selectbox(
-        "Sort / Rank Grid By",
-        SORT_OPTIONS,
-        index=SORT_OPTIONS.index(st.session_state.sort_mode),
-    )
-    if new_sort != st.session_state.sort_mode:
+    if scrape_btn:
+        st.session_state.safe_mode = safe_mode
+        st.session_state.fresh_refresh = fresh_refresh
+        st.session_state.sel_tags = (new_t or default_tags)[:MAX_HASHTAGS]
+        st.session_state.sel_plats = new_p or ["Instagram Reels"]
+        st.session_state.per_tag = int(min(new_n, slider_max))
         st.session_state.sort_mode = new_sort
-
-    st.divider()
-    scrape_btn = st.button("🚀 Scrape Deep Feed", type="primary", use_container_width=True)
+        if ignore_cooldown:
+            _clear_ig_cooldown()
 
     st.divider()
     user_data = get_user_records()
-    st.metric("Session Stored Records", len(user_data))
-    if st.button("🗑 Clear Session Data", use_container_width=True):
+    st.metric("Stored records", len(user_data))
+    if st.button("Clear session data", use_container_width=True):
         st.session_state.user_records = []
         st.rerun()
 
-sel_tags = st.session_state.sel_tags
+sel_tags = st.session_state.sel_tags[:MAX_HASHTAGS]
 sel_plats = st.session_state.sel_plats
-per_n = st.session_state.per_tag
+per_n = min(
+    st.session_state.per_tag,
+    MAX_POSTS_SAFE if st.session_state.safe_mode else MAX_POSTS_HARD,
+)
 
 # ── EXECUTE SCRAPE ────────────────────────────────────────────────────────────
 if scrape_btn and sel_tags:
-    if st.session_state.safe_mode and "Instagram Reels" in sel_plats and len(sel_tags) > 2:
-        st.warning(
-            "Safe Mode: IG will only scrape the first 2 hashtags this run. "
-            "Prefer 1 tag while recovering from a shadowban."
-        )
+    if not sel_plats:
+        st.error("Pick at least one platform.")
+        st.stop()
+
     cooling, cool_msg = _ig_cooldown_active()
     if cooling and "Instagram Reels" in sel_plats:
-        st.error(f"IG scrape blocked by cooldown: {cool_msg}")
-    prog_bar = st.progress(0.0, "Initializing Low-Memory Scraper...")
+        st.warning(
+            f"{cool_msg} — tick **Ignore IG cooldown this run** in the form after refreshing cookies."
+        )
+
+    st.caption(
+        f"Run limits: {len(sel_tags)}/{MAX_HASHTAGS} hashtags · {per_n} posts/tag · "
+        f"safe_mode={'on' if st.session_state.safe_mode else 'off'}"
+    )
+    prog_bar = st.progress(0.0, "Starting scraper…")
     status_box = st.empty()
 
     try:
@@ -1406,13 +1524,14 @@ if scrape_btn and sel_tags:
 
         if new_recs:
             save_user_records(new_recs, replace=st.session_state.fresh_refresh)
-            status_box.success(f"✅ Scrape Completed! Extracted {len(new_recs)} records.")
+            status_box.success(f"Scrape completed — {len(new_recs)} records.")
         else:
             status_box.warning(
-                "⚠️ Scrape finished, but 0 records were retrieved. Check tags or update cookies."
+                "0 records. If IG cooldown/checkpoint fired, clear cooldown, "
+                "confirm IG_* secrets, retry with 1 hashtag."
             )
 
-        time.sleep(2)
+        time.sleep(1.2)
         st.rerun()
     except Exception as e:
         prog_bar.empty()
@@ -1422,16 +1541,15 @@ if scrape_btn and sel_tags:
 # ── FILTER & SORT DATA ────────────────────────────────────────────────────────
 all_data = get_user_records()
 if not all_data:
-    st.info("No session data stored. Select hashtags and click 'Scrape Deep Feed'.")
-    with st.expander("How to keep the same Instagram account healthy"):
+    st.info("No session data yet. In the sidebar: pick up to 2 hashtags, set posts/tag, then Scrape Deep Feed.")
+    with st.expander("Same-account Instagram tips"):
         st.markdown(
-            """
-1. **Keep Same-Account Safe Mode ON** (default).
-2. Prefer full `IG_COOKIE` (`sessionid` + `csrftoken` + `ds_user_id` + `mid`) from one browser session — incomplete jars cause `ERR_TOO_MANY_REDIRECTS`.
-3. Run **1 hashtag**, ≤40 posts/tag, then stop for hours.
-4. Redirect loop / checkpoint / challenge → **stop 24–48h**, open Instagram normally once, refresh cookies, then resume.
-5. Prefer a **dedicated research account** (aged) — not a fresh 0/0 burner and not your main personal account.
-6. Don't browse IG on the same IP while a scrape is running.
+            f"""
+1. Keep **Same-Account Safe Mode** on.
+2. Secrets: `IG_SESSIONID`, `IG_CSRFTOKEN`, `IG_DS_USER_ID`, `IG_MID` from one browser session.
+3. Max **{MAX_HASHTAGS} hashtags** and **{MAX_POSTS_SAFE} posts/tag** per run.
+4. If cooldown/checkpoint: open Instagram in a normal browser, refresh secrets, click **Clear IG cooldown** (or tick Ignore cooldown).
+5. Use a dedicated research account — not your main personal login.
             """
         )
     st.stop()
